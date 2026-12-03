@@ -1,10 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  Scramjet portal — jsDelivr build
-  1. public repo, upload index.svg + sw.js
-  2. git tag v1 && git push origin v1
-  3. open https://cdn.jsdelivr.net/gh/USER/REPO@v1/index.svg
-  Bump the tag on every change. Never use @latest.
+  Scramjet portal — jsDelivr build. Upload with sw.js, tag v1, open the @v1 URL.
 -->
 <svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" style="position:fixed;inset:0">
 <title>Google Classroom</title>
@@ -35,9 +31,7 @@ h1{font-size:1.15rem;margin:0 0 3px}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:11px;
   padding:13px 15px;margin:16px 0;font-size:.82rem;line-height:1.6}
 .card b{display:block;margin-bottom:4px}
-#wisp{width:100%;background:#0b1017;border:1px solid var(--line);border-radius:7px;
-  padding:9px;outline:none;font-size:.8rem;margin-top:7px}
-#state{font-size:.8rem;margin-top:14px;color:var(--dim)}
+#state{font-size:.8rem;margin-top:14px;color:var(--dim);white-space:pre-wrap}
 #state.ok{color:#6ee7a8}#state.bad{color:#ff9b9b}
 #proxyView{position:absolute;inset:0;display:flex;flex-direction:column;background:#000;z-index:30}
 .toolbar{display:flex;align-items:center;gap:6px;padding:7px;background:var(--panel);
@@ -72,15 +66,15 @@ h1{font-size:1.15rem;margin:0 0 3px}
   <div class="chips" id="chips"></div>
 
   <div class="card">
-    <b>Transport (wisp)</b>
-    Scramjet needs a wisp endpoint to carry traffic. Defaults are shared and get hammered —
-    if pages won't load, paste your own.
-    <input id="wisp" spellcheck="false" autocapitalize="off"/>
+    <b>Transport</b>
+    Endpoints are probed on boot; the first live one is used. If nothing answers, hit
+    <b>Rotate</b> — or paste your own wisp.
     <div style="margin-top:9px;display:flex;gap:7px;flex-wrap:wrap">
-      <button id="saveWisp">Save</button>
-      <button id="resetWisp">Defaults</button>
+      <button id="rotate">Rotate</button>
       <button id="resetSw">Reinstall worker</button>
     </div>
+    <input id="wisp" placeholder="wss://your-wisp/" spellcheck="false" autocapitalize="off"
+      style="width:100%;background:#0b1017;border:1px solid var(--line);border-radius:7px;padding:9px;outline:none;font-size:.8rem;margin-top:8px"/>
   </div>
 
   <div id="state">Booting…</div>
@@ -111,74 +105,121 @@ h1{font-size:1.15rem;margin:0 0 3px}
 
 <script><![CDATA[
 const SCRAMJET = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet@2.1.0/dist/";
-const CTRL = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet-controller@0.1.0/dist/";
-const EPOXY = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/epoxy-transport@2/dist/index.mjs";
-const WISPS = ["wss://wisp.mercurywork.shop/", "wss://wisp.terbiumon.top/"];
+const CTRL     = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/scramjet-controller@0.1.0/dist/";
+const EPOXY    = "https://cdn.jsdelivr.net/npm/@mercuryworkshop/epoxy-transport@2/dist/index.mjs";
+
+/* Public endpoints. Probed live; first to answer wins. */
+const ENDPOINTS = [
+  { k: "wisp", u: "wss://wisp.mercurywork.shop/" },
+  { k: "bare", u: "https://bare.aliyahya.dev/" },
+  { k: "wisp", u: "wss://wisp.terbiumon.top/" },
+  { k: "bare", u: "https://uv.aliyahya.dev/bare/" },
+  { k: "wisp", u: "wss://wisp.holyunblocker.xyz/" },
+  { k: "bare", u: "https://bare.ironclad.io/" },
+  { k: "wisp", u: "wss://wisp.drkon.io/" },
+  { k: "bare", u: "https://bare.benroo.dev/" }
+];
 
 const $ = s => document.querySelector(s);
 const el = (t, c) => { const e = document.createElement(t); if (c) e.className = c; return e; };
 let toastT;
-function toast(m) {
-  const t = $("#toast"); t.textContent = m; t.classList.add("on");
-  clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove("on"), 2400);
-}
-function state(msg, cls) {
-  const s = $("#state"); s.textContent = msg;
-  s.className = cls || "";
-}
+const toast = m => { const t = $("#toast"); t.textContent = m; t.classList.add("on");
+  clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove("on"), 2400); };
+const state = (m, c) => { const s = $("#state"); s.textContent = m; s.className = c || ""; };
+
 const dir = location.pathname.replace(/[^/]*$/, "");
 const PREFIX = dir + "scramjet/";
 
-let controller = null, frame = null, curUrl = "";
+let controller = null, frame = null, curUrl = "", active = null, idx = 0;
 const hist = [];
 
-let wispIdx = Number(localStorage.getItem("sj_wisp_i") || 0);
-let customWisp = localStorage.getItem("sj_wisp") || "";
-const wispUrl = () => customWisp || WISPS[wispIdx % WISPS.length];
+function probe(ep) {
+  return new Promise(resolve => {
+    let done = false;
+    const finish = v => { if (!done) { done = true; resolve(v); } };
+    const timer = setTimeout(() => finish(false), 4000);
+    if (ep.k === "wisp") {
+      let ws;
+      try { ws = new WebSocket(ep.u); } catch { return finish(false); }
+      ws.onopen = () => { clearTimeout(timer); try { ws.close(); } catch {} finish(true); };
+      ws.onerror = () => { clearTimeout(timer); finish(false); };
+    } else {
+      fetch(ep.u, { signal: AbortSignal.timeout(4000) })
+        .then(r => r.json())
+        .then(j => { clearTimeout(timer); finish(Array.isArray(j.versions) && j.versions.length > 0); })
+        .catch(() => { clearTimeout(timer); finish(false); });
+    }
+  });
+}
+
+async function findEndpoint(startAt) {
+  for (let i = 0; i < ENDPOINTS.length; i++) {
+    const ep = ENDPOINTS[(startAt + i) % ENDPOINTS.length];
+    state("Probing " + ep.u.replace(/^(wss?|https?):\/\//, "") + " …");
+    if (await probe(ep)) return ep;
+  }
+  return null;
+}
+
+async function makeTransport(ep) {
+  if (ep.k === "wisp") {
+    const { EpoxyClient } = await import(EPOXY);
+    const t = new EpoxyClient({ wisp: ep.u });
+    if (t.init) await t.init();
+    return t;
+  }
+  const mod = await import("https://cdn.jsdelivr.net/npm/@mercuryworkshop/proxy-transports@1.0.2/dist/index.mjs");
+  const t = new mod.BareCompatibleClient(ep.u);
+  if (t.init) await t.init();
+  return t;
+}
 
 function nav(url) {
   curUrl = url;
   $("#purl").textContent = url;
-  if (frame) {
-    if (typeof frame.go === "function") frame.go(url);
-    else if (typeof frame.navigate === "function") frame.navigate(url);
-    else if (frame.element) frame.element.src = url;
-  }
+  if (!frame) return;
+  if (typeof frame.go === "function") frame.go(url);
+  else if (typeof frame.navigate === "function") frame.navigate(url);
+  else if (frame.element) frame.element.src = url;
 }
 
 function load(raw) {
   let s = raw.trim();
   if (!s) return;
-  if (!/^https?:\/\//i.test(s)) s = /^[\w-]+(\.[\w-]+)+/.test(s)
-    ? "https://" + s
-    : "https://duckduckgo.com/?q=" + encodeURIComponent(s);
+  if (!/^https?:\/\//i.test(s)) {
+    s = /^[\w-]+(\.[\w-]+)+/.test(s) ? "https://" + s
+      : "https://duckduckgo.com/?q=" + encodeURIComponent(s);
+  }
   hist.push(s);
   $("#hub").hidden = true;
   $("#proxyView").hidden = false;
   nav(s);
 }
 
-async function boot() {
-  if (!("serviceWorker" in navigator)) {
-    return state("This browser has no service worker support.", "bad");
-  }
-  state("Installing worker…");
+async function boot(startAt) {
+  if (!("serviceWorker" in navigator)) return state("No service worker support.", "bad");
   try {
+    state("Installing worker…");
     const reg = await navigator.serviceWorker.register(dir + "sw.js", { scope: dir });
     await navigator.serviceWorker.ready;
-    const sw = reg.active || navigator.serviceWorker.controller || reg.installing || reg.waiting;
+    const sw = reg.active || navigator.serviceWorker.controller || reg.waiting || reg.installing;
     if (!sw) throw new Error("worker not active");
     if (sw.state !== "activated") {
       await new Promise(r => {
         sw.addEventListener("statechange", () => sw.state === "activated" && r());
-        setTimeout(r, 5000);
+        setTimeout(r, 6000);
       });
     }
 
+    const ep = await findEndpoint(startAt);
+    if (!ep) {
+      state("No endpoint answered.\nHit Rotate, or paste your own wss:// below.", "bad");
+      return;
+    }
+    active = ep;
+
     state("Loading engine…");
-    const { EpoxyClient } = await import(EPOXY);
-    const transport = new EpoxyClient({ wisp: wispUrl() });
-    if (transport.init) await transport.init();
+    const transport = await makeTransport(ep);
 
     const C = globalThis.$scramjetController;
     if (!C || !C.Controller) throw new Error("controller missing");
@@ -194,15 +235,20 @@ async function boot() {
           all: SCRAMJET + "scramjet.js",
           sync: SCRAMJET + "scramjet.js",
           inject: SCRAMJET + "scramjet.js"
+        },
+        files: {
+          wasm: SCRAMJET + "scramjet.wasm",
+          all: SCRAMJET + "scramjet.js",
+          sync: SCRAMJET + "scramjet.js"
         }
       }
     });
     await controller.wait();
 
     frame = controller.createFrame($("#frame"));
-    state("Ready · " + wispUrl().replace(/^wss?:\/\//, ""), "ok");
+    state("Ready · " + ep.k + " · " + ep.u.replace(/^(wss?|https?):\/\//, ""), "ok");
   } catch (e) {
-    state("Engine failed: " + e.message + " — try another wisp, or Reinstall worker.", "bad");
+    state("Engine failed: " + e.message + "\nHit Rotate to try another endpoint.", "bad");
   }
 }
 
@@ -212,6 +258,36 @@ $("#back").onclick = () => { hist.pop(); const p = hist.pop(); if (p) { nav(p); 
 $("#reload").onclick = () => curUrl && nav(curUrl);
 $("#home").onclick = home;
 function home() { $("#proxyView").hidden = true; $("#hub").hidden = false; }
+
+$("#rotate").onclick = async () => {
+  if (!controller) { idx++; return boot(idx); }
+  const ep = await findEndpoint(++idx);
+  if (!ep) return state("Still nothing answering.", "bad");
+  try {
+    controller.setTransport(await makeTransport(ep));
+    state("Switched · " + ep.u, "ok");
+    if (curUrl) nav(curUrl);
+  } catch (e) { state("Switch failed: " + e.message, "bad"); }
+};
+
+$("#wisp").addEventListener("change", async e => {
+  const v = e.target.value.trim();
+  if (!/^wss?:\/\//.test(v)) return toast("Needs wss://");
+  const ep = { k: "wisp", u: v };
+  if (!(await probe(ep))) return toast("That endpoint didn't answer");
+  active = ep;
+  try {
+    if (controller) { controller.setTransport(await makeTransport(ep)); if (curUrl) nav(curUrl); }
+    else boot(0);
+    state("Using · " + v, "ok");
+  } catch (err) { state("Failed: " + err.message, "bad"); }
+});
+
+$("#resetSw").onclick = async () => {
+  (await navigator.serviceWorker.getRegistrations()).forEach(r => r.unregister());
+  if (window.caches) (await caches.keys()).forEach(k => caches.delete(k));
+  location.reload();
+};
 
 function cloak() {
   const w = open("about:blank", "_blank");
@@ -224,34 +300,15 @@ $("#pcloak").onclick = cloak;
 $("#panicBtn").onclick = () => { $("#panic").hidden = false; };
 addEventListener("keydown", e => {
   if ((e.key === "`" || e.key === "~") && e.target.tagName !== "INPUT") {
-    e.preventDefault();
-    $("#panic").hidden = !$("#panic").hidden;
+    e.preventDefault(); $("#panic").hidden = !$("#panic").hidden;
   }
 });
-
-$("#wisp").value = customWisp || wispUrl();
-$("#saveWisp").onclick = () => {
-  const v = $("#wisp").value.trim();
-  if (!/^wss?:\/\//.test(v)) return toast("Must start with wss://");
-  customWisp = v; localStorage.setItem("sj_wisp", v);
-  toast("Saved — reloading"); setTimeout(() => location.reload(), 500);
-};
-$("#resetWisp").onclick = () => {
-  customWisp = ""; localStorage.removeItem("sj_wisp");
-  localStorage.removeItem("sj_wisp_i"); location.reload();
-};
-$("#resetSw").onclick = async () => {
-  const regs = await navigator.serviceWorker.getRegistrations();
-  await Promise.all(regs.map(r => r.unregister()));
-  if (caches) (await caches.keys()).forEach(k => caches.delete(k));
-  location.reload();
-};
 
 [["Google","google.com"],["YouTube","youtube.com"],["Wikipedia","wikipedia.org"],
  ["Reddit","reddit.com"],["Spotify","open.spotify.com"],["Discord","discord.com"]]
  .forEach(([n,u]) => { const c = el("button","chip"); c.textContent = n; c.onclick = () => load(u); $("#chips").appendChild(c); });
 
-boot();
+boot(0);
 ]]></script>
 </div>
 </foreignObject>
